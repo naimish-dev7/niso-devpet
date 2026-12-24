@@ -1,0 +1,22 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Helper CLI: hk-say "message" [state] [project]
+set -euo pipefail
+
+if [ $# -lt 1 ]; then
+  echo 'Usage: hk-say "message" [idle|working|done|error|alert] [project]' >&2
+  exit 1
+fi
+
+MSG="$1"
+STATE="${2:-working}"
+PROJECT="${3:-HK}"
+URL="${HK_BRIDGE_URL:-http://127.0.0.1:8765/status}"
+
+PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"message":sys.argv[1],"state":sys.argv[2],"project":sys.argv[3]}))' "$MSG" "$STATE" "$PROJECT")"
+
+curl -sf --max-time 3 \
+  -X POST \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD" \
+  "$URL"
+echo ""
