@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Live Termux HTTP status bridge + local OpenAI-compatible HK (agy) API server.
+"""Smart OpenAI-compatible router + live Niso / Six-Eyes HTTP status bridge.
 
 Listens on 127.0.0.1:8765:
   GET  /status               -> returns latest Niso status JSON + timestamp (unchanged)
   POST /status               -> updates Niso state (idle|working|done|error|alert) (unchanged)
   GET  /v1/models            -> OpenAI models list containing model id "hk-agy"
-  POST /v1/chat/completions  -> runs latest user prompt via `agy -p`, updates Niso status,
-                                and returns a standard OpenAI chat.completion JSON (or SSE)
+  POST /v1/chat/completions  -> smart router:
+      * Task triggers ("hk", "agy", "repo", "git push", "build apk", "fix file", "termux")
+        launch `agy` in a background thread, update Niso status (working -> done/error),
+        and return immediately.
+      * All other messages proxy to Groq (openai/gpt-oss-20b -> fallback openai/gpt-oss-120b)
+        using the GROQ_API_KEY environment variable.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,8 +30,19 @@ HOST = os.environ.get("HK_BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HK_BRIDGE_PORT", "8765"))
 MODEL_ID = "hk-agy"
 AGY_BIN = os.environ.get("HK_AGY_BIN") or shutil.which("agy") or "/data/data/com.termux/files/usr/bin/agy"
-AGY_TIMEOUT = int(os.environ.get("HK_AGY_TIMEOUT", "120"))
+AGY_TIMEOUT = int(os.environ.get("HK_AGY_TIMEOUT", "180"))
 AGY_MODEL = os.environ.get("HK_AGY_MODEL", "").strip()
+
+GROQ_URL = os.environ.get("GROQ_API_URL", "https://api.groq.com/openai/v1/chat/completions")
+GROQ_MODELS = ("openai/gpt-oss-20b", "openai/gpt-oss-120b")
+GROQ_TIMEOUT = int(os.environ.get("GROQ_TIMEOUT", "30"))
+
+TASK_TRIGGERS = ("hk", "agy", "repo", "git push", "build apk", "fix file", "termux")
+TRIGGER_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(t) for t in TASK_TRIGGERS) + r")\b",
+    re.IGNORECASE,
+)
+
 VALID_STATES = {"idle", "working", "done", "error", "alert"}
 
 STATE_LOCK = threading.Lock()
@@ -78,9 +96,11 @@ def extract_latest_user_prompt(messages) -> str:
     return ""
 
 
+def is_task_prompt(prompt: str) -> bool:
+    return bool(TRIGGER_RE.search(prompt))
+
+
 def run_agy(prompt: str) -> tuple[bool, str]:
-    if not prompt:
-        return False, "No user message provided."
     cmd = [
         AGY_BIN,
         "-p", prompt,
@@ -95,27 +115,96 @@ def run_agy(prompt: str) -> tuple[bool, str]:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=AGY_TIMEOUT + 5,
+            timeout=AGY_TIMEOUT + 15,
             check=False,
         )
         out = (proc.stdout or "").strip()
         err = (proc.stderr or "").strip()
         if proc.returncode == 0:
-            return True, out or err or "(empty response from agy)"
+            return True, out or err or "HK task completed."
         detail = err or out or f"agy exited with status {proc.returncode}"
-        return False, f"HK (agy) returned status {proc.returncode}: {detail[:240]}"
+        return False, detail[:220]
     except subprocess.TimeoutExpired:
-        return False, (
-            f"HK (agy) is still warming up or timed out after {AGY_TIMEOUT}s "
-            f"for: \"{prompt[:80]}\". Bridge is online — retry or increase HK_AGY_TIMEOUT."
-        )
+        return False, f"HK (agy) timed out after {AGY_TIMEOUT}s."
     except FileNotFoundError:
         return False, f"agy binary not found at {AGY_BIN}"
     except Exception as exc:
-        return False, f"Error invoking agy: {exc}"
+        return False, f"HK error: {exc}"
+
+
+def _run_hk_background(prompt: str):
+    preview = prompt.replace("\n", " ")[:72]
+    set_status("working", project="HK", message=f"Running: {preview}")
+    ok, reply = run_agy(prompt)
+    clean_msg = reply.replace("\n", " ")[:120]
+    if ok:
+        set_status("done", project="HK", message=clean_msg)
+    else:
+        set_status("error", project="HK", message=clean_msg)
+
+
+def proxy_groq(messages: list, req_data: dict) -> tuple[bool, str, str]:
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not api_key:
+        return (
+            False,
+            "GROQ_API_KEY is not set. Start bridge with: "
+            'export GROQ_API_KEY="gsk_..." && python /sdcard/niso-devpet/bridge/hk_bridge.py',
+            MODEL_ID,
+        )
+
+    last_err = ""
+    for model in GROQ_MODELS:
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+        }
+        for k in ("temperature", "max_tokens", "max_completion_tokens", "top_p"):
+            if k in req_data and req_data[k] is not None:
+                payload[k] = req_data[k]
+
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            GROQ_URL,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "HK-OpenUltron-Bridge/2.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=GROQ_TIMEOUT) as resp:
+                raw = resp.read().decode("utf-8")
+                parsed = json.loads(raw)
+                text = (
+                    parsed.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                )
+                return True, (text or "").strip() or "(empty response)", model
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore")[:180]
+            except Exception:
+                pass
+            last_err = f"{model} HTTP {exc.code}: {err_body}"
+        except Exception as exc:
+            last_err = f"{model} error: {exc}"
+
+    return False, f"Groq unavailable ({last_err}).", GROQ_MODELS[-1]
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
+    def _safe_write(self, body: bytes):
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _send_json(self, code: int, payload: dict):
         body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(code)
@@ -124,7 +213,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        self._safe_write(body)
 
     def _send_sse_completion(self, completion_id: str, created: int, model: str, text: str):
         chunk = {
@@ -158,7 +247,37 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(body)
+        self._safe_write(body)
+
+    def _send_chat_reply(self, req_model: str, stream: bool, prompt: str, reply: str):
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        if stream:
+            self._send_sse_completion(completion_id, created, req_model, reply)
+            return
+        prompt_tokens = max(1, len(prompt.split()))
+        completion_tokens = max(1, len(reply.split()))
+        self._send_json(
+            200,
+            {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": req_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": reply},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+            },
+        )
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -220,7 +339,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
 
         if path in ("/v1/chat/completions", "/chat/completions"):
-            prompt = extract_latest_user_prompt(data.get("messages", []))
+            messages = data.get("messages", [])
+            prompt = extract_latest_user_prompt(messages)
             if not prompt:
                 self._send_json(
                     400,
@@ -235,44 +355,25 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
             req_model = str(data.get("model") or MODEL_ID)
             stream = bool(data.get("stream", False))
-            preview = prompt.replace("\n", " ")[:72]
-            set_status("working", project="OpenUltron", message=f"HK thinking: {preview}")
 
-            ok, reply = run_agy(prompt)
-            if ok:
-                set_status("done", project="OpenUltron", message=reply.replace("\n", " ")[:96])
-            else:
-                set_status("alert", project="OpenUltron", message=reply.replace("\n", " ")[:96])
-
-            completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-            created = int(time.time())
-            if stream:
-                self._send_sse_completion(completion_id, created, req_model, reply)
+            # Route 1: Task triggers -> instant reply + background agy thread
+            if is_task_prompt(prompt):
+                set_status("working", project="HK", message=f"Queued: {prompt.replace(chr(10), ' ')[:72]}")
+                t = threading.Thread(target=_run_hk_background, args=(prompt,), daemon=True)
+                t.start()
+                self._send_chat_reply(
+                    req_model,
+                    stream,
+                    prompt,
+                    "Got it — sent to HK in the background. Watch Niso for progress.",
+                )
                 return
 
-            prompt_tokens = max(1, len(prompt.split()))
-            completion_tokens = max(1, len(reply.split()))
-            self._send_json(
-                200,
-                {
-                    "id": completion_id,
-                    "object": "chat.completion",
-                    "created": created,
-                    "model": req_model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": reply},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": prompt_tokens + completion_tokens,
-                    },
-                },
-            )
+            # Route 2: Normal chat -> proxy straight to Groq (gpt-oss-20b -> gpt-oss-120b)
+            ok, reply, used_model = proxy_groq(messages, data)
+            if ok:
+                set_status("done", project="OpenUltron", message=reply.replace("\n", " ")[:96])
+            self._send_chat_reply(used_model if ok else req_model, stream, prompt, reply)
             return
 
         self._send_json(404, {"error": "not_found", "path": self.path})
@@ -283,10 +384,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    groq_ready = "set" if os.environ.get("GROQ_API_KEY", "").strip() else "missing"
     server = ThreadingHTTPServer((HOST, PORT), BridgeHandler)
     print(
-        f"Niso hk_bridge + OpenAI API listening on http://{HOST}:{PORT} "
-        f"(/status, /v1/models, /v1/chat/completions; agy={AGY_BIN})",
+        f"Niso hk_bridge smart router listening on http://{HOST}:{PORT} "
+        f"(/status, /v1/models, /v1/chat/completions; agy={AGY_BIN}; GROQ_API_KEY={groq_ready})",
         flush=True,
     )
     try:
