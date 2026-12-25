@@ -23,7 +23,8 @@ HOST = os.environ.get("HK_BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HK_BRIDGE_PORT", "8765"))
 MODEL_ID = "hk-agy"
 AGY_BIN = os.environ.get("HK_AGY_BIN") or shutil.which("agy") or "/data/data/com.termux/files/usr/bin/agy"
-AGY_TIMEOUT = int(os.environ.get("HK_AGY_TIMEOUT", "120"))
+AGY_TIMEOUT = int(os.environ.get("HK_AGY_TIMEOUT", "20"))
+AGY_MODEL = os.environ.get("HK_AGY_MODEL", "").strip()
 VALID_STATES = {"idle", "working", "done", "error", "alert"}
 
 STATE_LOCK = threading.Lock()
@@ -80,12 +81,21 @@ def extract_latest_user_prompt(messages) -> str:
 def run_agy(prompt: str) -> tuple[bool, str]:
     if not prompt:
         return False, "No user message provided."
+    cmd = [
+        AGY_BIN,
+        "-p", prompt,
+        "--output-format", "text",
+        "--print-timeout", f"{AGY_TIMEOUT}s",
+    ]
+    if AGY_MODEL:
+        cmd.extend(["--model", AGY_MODEL])
     try:
         proc = subprocess.run(
-            [AGY_BIN, "-p", prompt, "--output-format", "text", "--print-timeout", f"{AGY_TIMEOUT}s"],
+            cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=AGY_TIMEOUT + 15,
+            timeout=AGY_TIMEOUT + 5,
             check=False,
         )
         out = (proc.stdout or "").strip()
@@ -93,9 +103,12 @@ def run_agy(prompt: str) -> tuple[bool, str]:
         if proc.returncode == 0:
             return True, out or err or "(empty response from agy)"
         detail = err or out or f"agy exited with status {proc.returncode}"
-        return False, detail
+        return False, f"HK (agy) returned status {proc.returncode}: {detail[:240]}"
     except subprocess.TimeoutExpired:
-        return False, f"HK (agy) timed out after {AGY_TIMEOUT}s."
+        return False, (
+            f"HK (agy) is still warming up or timed out after {AGY_TIMEOUT}s "
+            f"for: \"{prompt[:80]}\". Bridge is online — retry or increase HK_AGY_TIMEOUT."
+        )
     except FileNotFoundError:
         return False, f"agy binary not found at {AGY_BIN}"
     except Exception as exc:
@@ -229,7 +242,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if ok:
                 set_status("done", project="OpenUltron", message=reply.replace("\n", " ")[:96])
             else:
-                set_status("error", project="OpenUltron", message=reply.replace("\n", " ")[:96])
+                set_status("alert", project="OpenUltron", message=reply.replace("\n", " ")[:96])
 
             completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
             created = int(time.time())
@@ -240,7 +253,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             prompt_tokens = max(1, len(prompt.split()))
             completion_tokens = max(1, len(reply.split()))
             self._send_json(
-                200 if ok else 502,
+                200,
                 {
                     "id": completion_id,
                     "object": "chat.completion",
