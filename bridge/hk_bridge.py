@@ -23,7 +23,7 @@ HOST = os.environ.get("HK_BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HK_BRIDGE_PORT", "8765"))
 MODEL_ID = "hk-agy"
 AGY_BIN = os.environ.get("HK_AGY_BIN") or shutil.which("agy") or "/data/data/com.termux/files/usr/bin/agy"
-AGY_TIMEOUT = int(os.environ.get("HK_AGY_TIMEOUT", "20"))
+AGY_TIMEOUT = int(os.environ.get("HK_AGY_TIMEOUT", "120"))
 AGY_MODEL = os.environ.get("HK_AGY_MODEL", "").strip()
 VALID_STATES = {"idle", "working", "done", "error", "alert"}
 
